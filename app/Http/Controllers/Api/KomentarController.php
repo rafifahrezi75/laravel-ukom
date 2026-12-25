@@ -35,34 +35,25 @@ class KomentarController extends Controller
      */
     public function store(Request $request)
     {
-        //define validation rules
         $validator = Validator::make($request->all(), [
-            'idartikel'   => 'required',
-            'idkomen'   => 'required',
-            'aksi'   => 'required',
-            'iduser'   => 'required',
-            'tglkomen'   => 'required',
-            'statuskomen'   => 'required',
-            'komentar'   => 'required',
+            'idartikel' => 'required|integer|exists:artikels,id',
+            'komentar'  => 'required|string|max:2000',
         ]);
 
-        //check if validation fails
         if ($validator->fails()) {
             return response()->json($validator->errors(), 422);
         }
 
-        //create komentar
         $komentar = Komentar::create([
-            'idartikel'   => $request->idartikel,
-            'idkomen'   => $request->idkomen,
-            'aksi'   => $request->aksi,
-            'iduser'   => $request->iduser,
-            'tglkomen'   => $request->tglkomen,
-            'statuskomen'   => $request->statuskomen,
-            'komentar'   => $request->komentar,
+            'idartikel'   => (int) $request->idartikel,
+            'idkomen'     => (int) $request->input('idkomen', 0),
+            'aksi'        => (int) $request->input('aksi', 0),
+            'iduser'      => auth()->guard('api')->id(),
+            'tglkomen'    => now()->toDateString(),
+            'statuskomen' => 1,
+            'komentar'    => $request->komentar,
         ]);
 
-        //return response
         return new UkomResource(true, 'Data Komentar Berhasil Ditambahkan!', $komentar);
     }
 

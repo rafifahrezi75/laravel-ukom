@@ -48,8 +48,13 @@ class LikeController extends Controller
 
     public function like(Request $request)
     {
+        $request->validate([
+            'idartikel' => 'required|integer|exists:artikels,id',
+        ]);
 
-        $existingLike = Like::where('iduser', $request->iduser)
+        $userId = auth()->guard('api')->id();
+
+        $existingLike = Like::where('iduser', $userId)
             ->where('idartikel', $request->idartikel)
             ->first();
 
@@ -61,20 +66,25 @@ class LikeController extends Controller
         }
 
         $like = new Like();
-        $like->iduser = $request->iduser;
-        $like->idartikel = $request->idartikel;
+        $like->iduser = $userId;
+        $like->idartikel = (int) $request->idartikel;
         $like->save();
 
         return response()->json([
             'success' => true,
             'message' => 'Anda telah memberi like pada artikel ini.',
-        ],200);
+        ], 200);
     }
 
     public function unlike(Request $request)
     {
+        $request->validate([
+            'idartikel' => 'required|integer|exists:artikels,id',
+        ]);
 
-        $like = Like::where('iduser', $request->iduser)
+        $userId = auth()->guard('api')->id();
+
+        $like = Like::where('iduser', $userId)
             ->where('idartikel', $request->idartikel)
             ->first();
 
@@ -90,6 +100,6 @@ class LikeController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Anda telah melakukan unlike pada artikel ini.'
-        ],200);
+        ], 200);
     }
 }

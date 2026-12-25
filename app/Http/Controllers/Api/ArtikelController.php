@@ -5,211 +5,261 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\UkomResource;
 use App\Models\Artikel;
+use App\Models\Komentar;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 
 class ArtikelController extends Controller
 {
-    /**
-     * index
-     *
-     * @return void
-     */
-    public function index()
+    private function baseQuery(Request $request)
     {
-        //get all artikels
-        $artikels = Artikel::latest()->join('kategoris', 'artikels.idkategori', '=', 'kategoris.id')->select(['artikels.*', 'kategoris.kategori'])->paginate(10);
+        $query = Artikel::query()
+            ->join('kategoris', 'artikels.idkategori', '=', 'kategoris.id')
+            ->select(['artikels.*', 'kategoris.kategori'])
+            ->withCount([
+                'likes',
+                'komentars' => fn ($q) => $q->whereIn('statuskomen', [1, 3]),
+            ]);
 
-        //return collection of artikels as a resource
+        if (! $request->boolean('all')) {
+            $query->where('artikels.is_published', true);
+        }
+
+        if ($q = trim((string) $request->query('q', ''))) {
+            $query->where(function ($sub) use ($q) {
+                $sub->where('artikels.judul', 'like', "%{$q}%")
+                    ->orWhere('artikels.excerpt', 'like', "%{$q}%")
+                    ->orWhere('artikels.content', 'like', "%{$q}%")
+                    ->orWhere('artikels.penulis', 'like', "%{$q}%");
+            });
+        }
+
+        if ($kat = trim((string) $request->query('kategori', ''))) {
+            $query->where(function ($sub) use ($kat) {
+                $sub->where('kategoris.kategori', $kat)
+                    ->orWhere('artikels.idkategori', $kat);
+            });
+        }
+
+        if ($status = $request->query('status')) {
+            $query->where('artikels.status', (int) $status);
+        }
+
+        if ($request->query('sort') === 'popular') {
+            $query->orderByDesc('likes_count')->orderByDesc('artikels.views');
+        } else {
+            $query->orderByDesc('artikels.tgl')->orderByDesc('artikels.id');
+        }
+
+        return $query;
+    }
+
+    private function uniqueSlug(string $title, ?int $ignoreId = null): string
+    {
+        $base = Str::slug($title) ?: 'artikel';
+        $slug = $base;
+        $i = 2;
+        while (
+            Artikel::where('slug', $slug)
+                ->when($ignoreId, fn ($q) => $q->where('id', '!=', $ignoreId))
+                ->exists()
+        ) {
+            $slug = "{$base}-{$i}";
+            $i++;
+        }
+        return $slug;
+    }
+
+    private function extractExcerpt(string $content, ?string $custom = null): string
+    {
+        if ($custom && trim($custom) !== '') {
+            return trim($custom);
+        }
+        $clean = preg_replace('/^(##\s*|>\s*)/m', '', $content);
+        return Str::limit(trim(preg_replace('/\s+/', ' ', (string) $clean)), 180);
+    }
+
+    public function index(Request $request)
+    {
+        $perPage = min(50, max(5, (int) $request->query('per_page', 10)));
+        $artikels = $this->baseQuery($request)->paginate($perPage);
         return new UkomResource(true, 'List Data Artikel', $artikels);
     }
 
-    /**
-     * store
-     *
-     * @param  mixed $request
-     * @return void
-     */
+    public function indexartikel(Request $request)
+    {
+        $artikels = $this->baseQuery($request)->get();
+        return new UkomResource(true, 'List Data Artikel', $artikels);
+    }
+
+    public function indexartikel1(Request $request)
+    {
+        $artikels = $this->baseQuery($request)->where('artikels.status', 1)->get();
+        return new UkomResource(true, 'List Data Artikel Utama', $artikels);
+    }
+
     public function store(Request $request)
     {
-        //define validation rules
         $validator = Validator::make($request->all(), [
-            'image'     => 'required|image|mimes:jpeg,png,jpg,gif,svg|max:2048',
-            'judul'     => 'required',
-            'idkategori'   => 'required',
-            'tgl'   => 'required',
-            'penulis'   => 'required',
-            'status'   => 'required',
-            'para1'   => 'required',
-            'para2'   => 'required',
-            'para3'   => 'required',
-            'para4'   => 'required',
+            'image'      => 'required|image|mimes:jpeg,png,jpg,webp|max:2048',
+            'judul'      => 'required|string|max:255',
+            'idkategori' => 'required|integer|exists:kategoris,id',
+            'tgl'        => 'required|date',
+            'penulis'    => 'required|string|max:120',
+            'status'     => 'required|integer|in:1,2,3',
+            'content'    => 'required|string|min:20',
         ]);
 
-        //check if validation fails
         if ($validator->fails()) {
             return response()->json($validator->errors(), 422);
         }
 
-        //upload image
         $image = $request->file('image');
         $image->storeAs('public/artikels', $image->hashName());
 
-        //create artikels
+        $content = (string) $request->content;
+        $excerpt = $this->extractExcerpt($content, $request->input('excerpt'));
+        $paras = array_values(array_filter(array_map('trim', explode("\n\n", $content))));
+
         $artikel = Artikel::create([
-            'image'     => $image->hashName(),
-            'judul'     => $request->judul,
-            'idkategori'   => $request->idkategori,
-            'tgl'   => $request->tgl,
-            'penulis'   => $request->penulis,
-            'status'   => $request->status,
-            'para1'   => $request->para1,
-            'para2'   => $request->para2,
-            'para3'   => $request->para3,
-            'para4'   => $request->para4,
+            'image'        => $image->hashName(),
+            'judul'        => $request->judul,
+            'slug'         => $this->uniqueSlug($request->judul),
+            'idkategori'   => (int) $request->idkategori,
+            'tgl'          => $request->tgl,
+            'penulis'      => $request->penulis,
+            'status'       => (int) $request->status,
+            'excerpt'      => $excerpt,
+            'content'      => $content,
+            'views'        => 0,
+            'is_published' => filter_var($request->input('is_published', true), FILTER_VALIDATE_BOOLEAN),
+            'para1'        => $paras[0] ?? $excerpt,
+            'para2'        => $paras[1] ?? '',
+            'para3'        => $paras[2] ?? '',
+            'para4'        => $paras[3] ?? '',
         ]);
 
-        //return response
         return new UkomResource(true, 'Data Artikel Berhasil Ditambahkan!', $artikel);
     }
 
-    /**
-     * show
-     *
-     * @param  mixed $artikel
-     * @return void
-     */
-    public function show($id)
+    public function show(Request $request, $idOrSlug)
     {
-        //find artikel by ID
-        $artikel = Artikel::join('kategoris', 'artikels.idkategori', '=', 'kategoris.id')->select(['artikels.*', 'kategoris.id', 'kategoris.kategori'])->find($id);
+        $artikel = Artikel::query()
+            ->join('kategoris', 'artikels.idkategori', '=', 'kategoris.id')
+            ->select(['artikels.*', 'kategoris.kategori'])
+            ->withCount([
+                'likes',
+                'komentars' => fn ($q) => $q->whereIn('statuskomen', [1, 3]),
+            ])
+            ->where(function ($q) use ($idOrSlug) {
+                $q->where('artikels.slug', $idOrSlug);
+                if (ctype_digit((string) $idOrSlug)) {
+                    $q->orWhere('artikels.id', (int) $idOrSlug);
+                }
+            })
+            ->first();
 
-        //return single artikel as a resource
-        return new UkomResource(true, 'Detail Data Artikel!', $artikel);
+        if (! $artikel) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Artikel tidak ditemukan.',
+            ], 404);
+        }
+
+        if (! $request->boolean('preview')) {
+            Artikel::where('id', $artikel->id)->increment('views');
+            $artikel->views = (int) $artikel->views + 1;
+        }
+
+        $comments = Komentar::query()
+            ->join('users', 'komentars.iduser', '=', 'users.id')
+            ->select(['komentars.*', 'users.name'])
+            ->where('komentars.idartikel', $artikel->id)
+            ->whereIn('komentars.statuskomen', [1, 3])
+            ->latest('komentars.id')
+            ->get();
+
+        $userId = auth()->guard('api')->id();
+        $likedByMe = $userId
+            ? $artikel->likes()->where('iduser', $userId)->exists()
+            : false;
+
+        $data = $artikel->toArray();
+        $data['comments'] = $comments;
+        $data['liked_by_me'] = $likedByMe;
+
+        return new UkomResource(true, 'Detail Data Artikel!', $data);
     }
 
-    /**
-     * update
-     *
-     * @param  mixed $request
-     * @param  mixed $artikel
-     * @return void
-     */
     public function update(Request $request, $id)
     {
-        //define validation rules
         $validator = Validator::make($request->all(), [
-            'judul'     => 'required',
-            'idkategori'   => 'required',
-            'tgl'   => 'required',
-            'penulis'   => 'required',
-            'status'   => 'required',
-            'para1'   => 'required',
-            'para2'   => 'required',
-            'para3'   => 'required',
-            'para4'   => 'required',
+            'image'      => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
+            'judul'      => 'required|string|max:255',
+            'idkategori' => 'required|integer|exists:kategoris,id',
+            'tgl'        => 'required|date',
+            'penulis'    => 'required|string|max:120',
+            'status'     => 'required|integer|in:1,2,3',
+            'content'    => 'required|string|min:20',
         ]);
 
-        //check if validation fails
         if ($validator->fails()) {
             return response()->json($validator->errors(), 422);
         }
 
-        //find artikel by ID
         $artikel = Artikel::find($id);
-
-        //check if image is not empty
-        if ($request->hasFile('image')) {
-
-            //upload image
-            $image = $request->file('image');
-            $image->storeAs('public/artikels', $image->hashName());
-
-            //delete old image
-            Storage::delete('public/artikels/'.basename($artikel->image));
-
-            //update artikel with new image
-            $artikel->update([
-                'image'     => $image->hashName(),
-                'judul'     => $request->judul,
-                'idkategori'   => $request->idkategori,
-                'tgl'   => $request->tgl,
-                'penulis'   => $request->penulis,
-                'status'   => $request->status,
-                'para1'   => $request->para1,
-                'para2'   => $request->para2,
-                'para3'   => $request->para3,
-                'para4'   => $request->para4,
-            ]);
-
-        } else {
-
-            //update artikel without image
-            $artikel->update([
-                'judul'     => $request->judul,
-                'idkategori'   => $request->idkategori,
-                'tgl'   => $request->tgl,
-                'penulis'   => $request->penulis,
-                'status'   => $request->status,
-                'para1'   => $request->para1,
-                'para2'   => $request->para2,
-                'para3'   => $request->para3,
-                'para4'   => $request->para4,
-            ]);
+        if (! $artikel) {
+            return response()->json(['message' => 'Artikel tidak ditemukan.'], 404);
         }
 
-        //return response
+        $content = (string) $request->content;
+        $excerpt = $this->extractExcerpt($content, $request->input('excerpt'));
+        $paras = array_values(array_filter(array_map('trim', explode("\n\n", $content))));
+
+        $payload = [
+            'judul'        => $request->judul,
+            'slug'         => $this->uniqueSlug($request->judul, $artikel->id),
+            'idkategori'   => (int) $request->idkategori,
+            'tgl'          => $request->tgl,
+            'penulis'      => $request->penulis,
+            'status'       => (int) $request->status,
+            'excerpt'      => $excerpt,
+            'content'      => $content,
+            'is_published' => filter_var($request->input('is_published', $artikel->is_published), FILTER_VALIDATE_BOOLEAN),
+            'para1'        => $paras[0] ?? $excerpt,
+            'para2'        => $paras[1] ?? '',
+            'para3'        => $paras[2] ?? '',
+            'para4'        => $paras[3] ?? '',
+        ];
+
+        if ($request->hasFile('image')) {
+            $image = $request->file('image');
+            $image->storeAs('public/artikels', $image->hashName());
+            if (! str_starts_with((string) $artikel->getRawOriginal('image'), 'http')) {
+                Storage::delete('public/artikels/' . basename((string) $artikel->getRawOriginal('image')));
+            }
+            $payload['image'] = $image->hashName();
+        }
+
+        $artikel->update($payload);
+
         return new UkomResource(true, 'Data Artikel Berhasil Diubah!', $artikel);
     }
 
-    /**
-     * destroy
-     *
-     * @param  mixed $artikel
-     * @return void
-     */
     public function destroy($id)
     {
-
-        //find artikels by ID
         $artikel = Artikel::find($id);
+        if (! $artikel) {
+            return response()->json(['message' => 'Artikel tidak ditemukan.'], 404);
+        }
 
-        //delete image
-        Storage::delete('public/artikels/'.basename($artikel->image));
-
-        //delete artikels
+        if (! str_starts_with((string) $artikel->getRawOriginal('image'), 'http')) {
+            Storage::delete('public/artikels/' . basename((string) $artikel->getRawOriginal('image')));
+        }
         $artikel->delete();
 
-        //return response
         return new UkomResource(true, 'Data Artikel Berhasil Dihapus!', null);
-    }
-
-    /**
-     * indexartikel
-     *
-     * @return void
-     */
-    public function indexartikel()
-    {
-        //get all artikels
-        $artikels = Artikel::latest()->join('kategoris', 'artikels.idkategori', '=', 'kategoris.id')->select(['artikels.*', 'kategoris.kategori'])->paginate(20);
-
-        //return collection of artikels as a resource
-        return new UkomResource(true, 'List Data Artikel', $artikels);
-    }
-
-    /**
-     * indexartikel1
-     *
-     * @return void
-     */
-    public function indexartikel1()
-    {
-        //get all artikels
-        $artikels = Artikel::latest()->join('kategoris', 'artikels.idkategori', '=', 'kategoris.id')->select(['artikels.*', 'kategoris.kategori'])->get();
-
-        //return collection of artikels as a resource
-        return new UkomResource(true, 'List Data Artikel', $artikels);
     }
 }
